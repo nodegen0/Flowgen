@@ -13,6 +13,7 @@ Run with:
 """
 
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -25,6 +26,7 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from bson import ObjectId
+from bson.errors import InvalidId
 from jose import jwt, JWTError
 
 # Ensure backend root is on sys.path
@@ -48,10 +50,12 @@ from app.database import (
     ping_database,
     projects_col,
     analyses_col,
+    annotations_col,
     users_col,
 )
 from app import auth
 from app.routes import auth as auth_router_mod, projects as projects_router_mod, chat, bookings
+from app.routes.projects import build_static_explanation
 
 app = FastAPI(title="FlowGen Analysis API")
 
@@ -132,22 +136,29 @@ async def calculate_user_storage(user_id: str | None) -> int:
     if not user_id:
         return 0
     total = 0
+    counted_paths: set[str] = set()
     try:
         cursor = projects_col.find({"user_id": user_id})
         async for project in cursor:
             # Check zip file
             zip_path = project.get("zip_path")
-            if zip_path and os.path.exists(zip_path):
-                try:
-                    total += os.path.getsize(zip_path)
-                except OSError:
-                    pass
+            if zip_path and os.path.isfile(zip_path):
+                abs_zip = os.path.abspath(zip_path)
+                if abs_zip not in counted_paths:
+                    counted_paths.add(abs_zip)
+                    try:
+                        total += os.path.getsize(abs_zip)
+                    except OSError:
+                        pass
             # Check extracted / cloned project folder
-            pname = project.get("name")
-            if pname:
-                folder_path = os.path.join(UPLOAD_DIR, pname)
-                if os.path.exists(folder_path):
-                    total += get_dir_size(folder_path)
+            folder_path = project.get("project_path")
+            if not folder_path and project.get("name"):
+                folder_path = os.path.join(UPLOAD_DIR, project.get("name"))
+            if folder_path and os.path.isdir(folder_path):
+                abs_folder = os.path.abspath(folder_path)
+                if abs_folder not in counted_paths:
+                    counted_paths.add(abs_folder)
+                    total += get_dir_size(abs_folder)
     except Exception as e:
         print(f"Error calculating user storage: {e}")
     return total
@@ -196,25 +207,16 @@ async def health():
 async def list_recent_projects(request: Request, search: str = None):
     """
     Retrieve project history stored in MongoDB.
-    Filters by logged-in user if authenticated, and filters by search term if provided.
+    Only authenticated users see their own projects. Guests receive an empty list.
     """
     user = await get_optional_user(request)
-    query = {}
-    if user:
-        # If user is authenticated, query for their projects or legacy unowned projects
-        user_id_str = str(user["_id"])
-        query["$or"] = [
-            {"user_id": user_id_str},
-            {"user_id": None},
-            {"user_id": {"$exists": False}}
-        ]
-    
+    if not user:
+        return {"projects": []}
+
+    query: dict = {"user_id": str(user["_id"])}
+
     if search:
-        search_filter = {"name": {"$regex": search.strip(), "$options": "i"}}
-        if "$or" in query:
-            query = {"$and": [query, search_filter]}
-        else:
-            query["name"] = search_filter["name"]
+        query["name"] = {"$regex": re.escape(search.strip()), "$options": "i"}
 
     try:
         cursor = projects_col.find(query).sort("created_at", -1).limit(50)
@@ -243,19 +245,25 @@ async def list_recent_projects(request: Request, search: str = None):
 
 
 @app.get("/api/projects/{project_id}/analysis")
-async def get_project_analysis(project_id: str):
+async def get_project_analysis(project_id: str, request: Request):
     """Retrieve full analysis results for a project to view it without re-analyzing."""
+    user = await get_optional_user(request)
     try:
-        project = await projects_col.find_one({"_id": ObjectId(project_id)})
+        try:
+            proj_oid = ObjectId(project_id)
+        except (InvalidId, TypeError):
+            raise HTTPException(status_code=404, detail="Invalid project ID")
+
+        project = await projects_col.find_one({"_id": proj_oid})
         if not project:
             raise HTTPException(status_code=404, detail="Project not found")
 
+        if not user or project.get("user_id") != str(user["_id"]):
+            raise HTTPException(status_code=403, detail="Not authorized to access this project")
+
         analysis = await analyses_col.find_one({"project_id": project_id})
         if not analysis:
-            try:
-                analysis = await analyses_col.find_one({"project_id": ObjectId(project_id)})
-            except Exception:
-                pass
+            analysis = await analyses_col.find_one({"project_id": proj_oid})
 
         if not analysis:
             raise HTTPException(status_code=404, detail="Analysis not found for this project")
@@ -264,11 +272,12 @@ async def get_project_analysis(project_id: str):
             "project_name": project.get("name", "Project"),
             "project_id": str(project["_id"]),
             "analysis_id": str(analysis["_id"]),
+            "source": project.get("source", "zip"),
             "symbol_table": analysis.get("symbol_table", {}),
             "call_graph": analysis.get("call_graph", {}),
             "dep_graph": analysis.get("dep_graph", {}),
             "cfgs": analysis.get("cfgs", {}),
-            "project_path": project.get("zip_path", ""),
+            "project_path": project.get("project_path") or project.get("zip_path", ""),
             "created_at": project.get("created_at").isoformat() if project.get("created_at") else None,
         }
     except HTTPException:
@@ -282,31 +291,44 @@ async def delete_project_endpoint(project_id: str, request: Request):
     """Delete a project, its associated analyses, and clean up disk storage to free quota."""
     user = await get_optional_user(request)
     try:
-        project = await projects_col.find_one({"_id": ObjectId(project_id)})
+        try:
+            proj_oid = ObjectId(project_id)
+        except (InvalidId, TypeError):
+            raise HTTPException(status_code=404, detail="Invalid project ID")
+
+        project = await projects_col.find_one({"_id": proj_oid})
         if not project:
             raise HTTPException(status_code=404, detail="Project not found")
 
-        if project.get("user_id") and user and project.get("user_id") != str(user["_id"]):
+        if project.get("user_id") and (not user or project.get("user_id") != str(user["_id"])):
             raise HTTPException(status_code=403, detail="Not authorized to delete this project")
 
         # Clean up files on disk to free up user's 200MB quota
         zip_path = project.get("zip_path")
-        if zip_path and os.path.exists(zip_path):
+        if zip_path and os.path.isfile(zip_path):
             try:
                 os.remove(zip_path)
             except OSError:
                 pass
 
-        pname = project.get("name")
-        if pname:
-            folder_path = os.path.join(UPLOAD_DIR, pname)
-            if os.path.exists(folder_path):
-                try:
+        proj_path = project.get("project_path")
+        if proj_path and os.path.isdir(proj_path):
+            shutil.rmtree(proj_path, ignore_errors=True)
+        else:
+            pname = project.get("name")
+            if pname:
+                folder_path = os.path.join(UPLOAD_DIR, pname)
+                if os.path.isdir(folder_path):
                     shutil.rmtree(folder_path, ignore_errors=True)
-                except OSError:
-                    pass
 
-        await projects_col.delete_one({"_id": ObjectId(project_id)})
+        analysis_ids = [
+            str(a["_id"])
+            async for a in analyses_col.find({"project_id": project_id}, {"_id": 1})
+        ]
+        if analysis_ids:
+            await annotations_col.delete_many({"analysis_id": {"$in": analysis_ids}})
+
+        await projects_col.delete_one({"_id": proj_oid})
         await analyses_col.delete_many({"project_id": project_id})
         return {"deleted": project_id, "success": True}
     except HTTPException:
@@ -348,8 +370,13 @@ async def upload_zip(request: Request, file: UploadFile = File(...)):
             detail=f"Storage quota reached: You have used {used_mb:.1f} MB of your 200 MB limit. Please delete existing projects to free up space."
         )
 
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    filepath = os.path.join(UPLOAD_DIR, file.filename)
+    scope_dir = os.path.join(
+        UPLOAD_DIR,
+        f"user_{user_id}" if user_id else f"guest_{uuid.uuid4().hex[:8]}",
+    )
+    os.makedirs(scope_dir, exist_ok=True)
+    safe_filename = os.path.basename(file.filename)
+    filepath = os.path.join(scope_dir, safe_filename)
 
     # Stream file to disk while enforcing max 200MB upload limit and user quota
     bytes_written = 0
@@ -399,7 +426,7 @@ async def upload_zip(request: Request, file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Corrupted or invalid zip file.")
 
     try:
-        project_path = extract_project(filepath)
+        project_path = extract_project(filepath, extract_dir=scope_dir)
     except Exception as e:
         if os.path.exists(filepath):
             os.remove(filepath)
@@ -408,6 +435,9 @@ async def upload_zip(request: Request, file: UploadFile = File(...)):
     try:
         result = run_full_analysis(project_path)
     except Exception as e:
+        if os.path.exists(filepath):
+            os.remove(filepath)
+        shutil.rmtree(project_path, ignore_errors=True)
         raise HTTPException(status_code=500, detail=f"Analysis failed: {e}")
 
     pname = os.path.basename(project_path)
@@ -420,6 +450,7 @@ async def upload_zip(request: Request, file: UploadFile = File(...)):
             "user_id": str(user["_id"]) if user else None,
             "username": user["username"] if user else None,
             "zip_path": filepath,
+            "project_path": project_path,
             "source": "zip",
             "created_at": datetime.utcnow(),
         }
@@ -443,6 +474,10 @@ async def upload_zip(request: Request, file: UploadFile = File(...)):
 
 @app.post("/api/analyze-git")
 async def analyze_git(request: Request, req: GitRequest):
+    git_url = (req.url or "").strip()
+    if not git_url or git_url.startswith("-") or not re.match(r"^(https?://|git@|ssh://)", git_url, re.IGNORECASE):
+        raise HTTPException(status_code=400, detail="Invalid Git repository URL")
+
     user = await get_optional_user(request)
     user_id = str(user["_id"]) if user else None
 
@@ -455,22 +490,30 @@ async def analyze_git(request: Request, req: GitRequest):
             detail=f"Storage quota reached: You have used {used_mb:.1f} MB of your 200 MB limit. Please delete existing projects to free up space."
         )
 
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    repo_name = req.url.rstrip("/").split("/")[-1].replace(".git", "") or "repo"
-    dest = os.path.join(UPLOAD_DIR, f"{repo_name}-{uuid.uuid4().hex[:8]}")
+    scope_dir = os.path.join(
+        UPLOAD_DIR,
+        f"user_{user_id}" if user_id else f"guest_{uuid.uuid4().hex[:8]}",
+    )
+    os.makedirs(scope_dir, exist_ok=True)
+    repo_name = git_url.rstrip("/").split("/")[-1].replace(".git", "") or "repo"
+    repo_name = re.sub(r"[^A-Za-z0-9._-]", "_", repo_name)
+    dest = os.path.join(scope_dir, f"{repo_name}-{uuid.uuid4().hex[:8]}")
 
     try:
         subprocess.run(
-            ["git", "clone", "--depth", "1", req.url, dest],
+            ["git", "clone", "--depth", "1", "--", git_url, dest],
             check=True,
             capture_output=True,
             timeout=120,
         )
     except FileNotFoundError:
+        shutil.rmtree(dest, ignore_errors=True)
         raise HTTPException(status_code=500, detail="git is not installed on the server")
     except subprocess.CalledProcessError as e:
+        shutil.rmtree(dest, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"git clone failed: {e.stderr.decode(errors='ignore')}")
     except subprocess.TimeoutExpired:
+        shutil.rmtree(dest, ignore_errors=True)
         raise HTTPException(status_code=408, detail="git clone timed out")
 
     # Enforce 200MB limit on cloned repo
@@ -496,7 +539,8 @@ async def analyze_git(request: Request, req: GitRequest):
     try:
         project_doc = {
             "name": repo_name,
-            "git_url": req.url,
+            "git_url": git_url,
+            "project_path": dest,
             "user_id": str(user["_id"]) if user else None,
             "username": user["username"] if user else None,
             "source": "git",
@@ -523,32 +567,103 @@ async def analyze_git(request: Request, req: GitRequest):
 class FileContentRequest(BaseModel):
     project_name: str
     file_path: str
+    project_id: str | None = None
+
+
+async def _resolve_project_dir(req: FileContentRequest, user: dict | None = None) -> tuple[str | None, dict | None]:
+    """Resolve the on-disk directory and MongoDB record for a zip or git-cloned project."""
+    candidates: list[str] = []
+    matched_proj: dict | None = None
+
+    if req.project_id:
+        try:
+            proj = await projects_col.find_one({"_id": ObjectId(req.project_id)})
+            if proj:
+                matched_proj = proj
+                if proj.get("user_id") and (not user or proj["user_id"] != str(user["_id"])):
+                    raise HTTPException(status_code=403, detail="Not authorized to access this project's files")
+                if proj.get("project_path"):
+                    candidates.append(proj["project_path"])
+                if proj.get("zip_path"):
+                    stem = os.path.splitext(os.path.basename(proj["zip_path"]))[0]
+                    candidates.append(os.path.join(os.path.dirname(proj["zip_path"]), stem))
+                    candidates.append(os.path.join(UPLOAD_DIR, stem))
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    if req.project_name and matched_proj is None:
+        try:
+            name_query: dict = {"name": req.project_name}
+            if user:
+                name_query["user_id"] = str(user["_id"])
+            else:
+                name_query["$or"] = [{"user_id": None}, {"user_id": {"$exists": False}}]
+            proj = await projects_col.find_one(name_query, sort=[("created_at", -1)])
+            if proj:
+                matched_proj = proj
+                if proj.get("project_path"):
+                    candidates.append(proj["project_path"])
+                if proj.get("zip_path"):
+                    stem = os.path.splitext(os.path.basename(proj["zip_path"]))[0]
+                    candidates.append(os.path.join(os.path.dirname(proj["zip_path"]), stem))
+            else:
+                other_proj = await projects_col.find_one({"name": req.project_name})
+                if other_proj and other_proj.get("user_id"):
+                    raise HTTPException(status_code=403, detail="Not authorized to access this project's files")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+        if matched_proj:
+            candidates.append(os.path.join(UPLOAD_DIR, req.project_name))
+
+    for cand in candidates:
+        if cand and os.path.isdir(cand):
+            return os.path.abspath(cand), matched_proj
+
+    return None, matched_proj
 
 
 @app.post("/api/file-content")
-def get_file_content(req: FileContentRequest):
+async def get_file_content(req: FileContentRequest, request: Request):
     """
-    Return the raw source of a single file inside an uploaded project.
-    project_name  — the folder name under uploads/  (e.g. "my_project")
-    file_path     — relative path inside that folder (e.g. "src/main.py")
+    Return the raw source of a single file inside an uploaded or cloned project.
     """
-    safe_rel = os.path.normpath(req.file_path).lstrip("/\\").lstrip(".").lstrip("/\\")
-    project_dir = os.path.join(UPLOAD_DIR, req.project_name)
-    full_path   = os.path.join(project_dir, safe_rel)
-    full_path   = os.path.abspath(full_path)
-    project_dir = os.path.abspath(project_dir)
+    user = await get_optional_user(request)
+    project_dir, project_doc = await _resolve_project_dir(req, user=user)
+    if project_doc and project_doc.get("user_id") and (
+        not user or project_doc.get("user_id") != str(user["_id"])
+    ):
+        raise HTTPException(status_code=403, detail="Not authorized to access this project's files")
 
-    if not full_path.startswith(project_dir):
+    if not project_dir:
+        raise HTTPException(status_code=404, detail=f"Project files not found for: {req.project_name}")
+
+    req_rel = req.file_path.replace("\\", "/").lstrip("/")
+    if ".." in req_rel.split("/") or os.path.isabs(req.file_path):
         raise HTTPException(status_code=403, detail="Path traversal not allowed")
+
+    full_path = os.path.abspath(os.path.join(project_dir, req_rel))
+
+    if os.path.commonpath([full_path, project_dir]) != project_dir:
+        raise HTTPException(status_code=403, detail="Path traversal not allowed")
+
     if not os.path.isfile(full_path):
-        for root, _, files in os.walk(project_dir):
-            for f in files:
-                if os.path.join(root, f).replace("\\", "/").endswith(req.file_path.replace("\\", "/")):
-                    full_path = os.path.join(root, f)
-                    break
+        if os.path.isdir(project_dir):
+            target_suffix = req_rel
+            for root, _, files in os.walk(project_dir):
+                for f in files:
+                    cand = os.path.abspath(os.path.join(root, f))
+                    if cand.replace("\\", "/").endswith(target_suffix) and os.path.commonpath([cand, project_dir]) == project_dir:
+                        full_path = cand
+                        break
+                else:
+                    continue
+                break
             else:
-                continue
-            break
+                raise HTTPException(status_code=404, detail=f"File not found: {req.file_path}")
         else:
             raise HTTPException(status_code=404, detail=f"File not found: {req.file_path}")
 
@@ -563,12 +678,13 @@ def get_file_content(req: FileContentRequest):
 
 @app.post("/api/explain")
 async def api_explain(req: ExplainRequest):
-    """Explain a code node using Gemini AI."""
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
+    """Explain a code node using Gemini AI, with a static structural summary fallback."""
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not api_key or api_key == "your_gemini_api_key_here":
         return {
-            "summary": "Gemini API key is not configured. Add GEMINI_API_KEY in backend/.env to enable AI explanations.",
-            "node_id": req.node_id
+            "summary": build_static_explanation(req.node_id, req.snippet, req.type),
+            "node_id": req.node_id,
+            "mode": "static",
         }
 
     try:
@@ -593,9 +709,16 @@ Keep it short and clear."""
             contents=prompt,
         )
         summary = response.text if hasattr(response, "text") else str(response)
-        return {"summary": summary, "node_id": req.node_id}
+        if not summary:
+            summary = build_static_explanation(req.node_id, req.snippet, req.type)
+        return {"summary": summary, "node_id": req.node_id, "mode": "ai"}
     except Exception as e:
-        return {"summary": f"Could not generate AI explanation: {e}", "node_id": req.node_id}
+        print(f"Gemini explain fallback: {e}")
+        return {
+            "summary": build_static_explanation(req.node_id, req.snippet, req.type),
+            "node_id": req.node_id,
+            "mode": "static",
+        }
 
 
 if __name__ == "__main__":

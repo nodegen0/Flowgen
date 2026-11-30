@@ -1,14 +1,11 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
-import GraphPanel from './GraphPanel.jsx';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import GraphPanel, { TYPE_COLOR, CFG_KIND_COLOR } from './GraphPanel.jsx';
 import CodeViewer from './CodeViewer.jsx';
-import { API_BASE_URL } from '../api.js';
-
-const TYPE_COLOR = {
-  function: '#00e5ff',
-  class:    '#00ffa3',
-  method:   '#ffb800',
-  file:     '#7c3aed',
-};
+import {
+  fetchFileContent,
+  explainNode,
+  downloadResultsAsJson,
+} from '../api.js';
 
 function extractSnippet(fullCode, startLine, maxLines = 60) {
   if (!fullCode || !startLine) return fullCode || '';
@@ -16,6 +13,25 @@ function extractSnippet(fullCode, startLine, maxLines = 60) {
   const start = Math.max(0, startLine - 1);
   const end   = Math.min(lines.length, start + maxLines);
   return lines.slice(start, end).join('\n');
+}
+
+function findSymbolFile(symbolTable, funcName) {
+  if (!symbolTable || !funcName) return null;
+  if (symbolTable.functions?.[funcName]?.file) {
+    return symbolTable.functions[funcName].file;
+  }
+  if (funcName.includes('.')) {
+    const [cls, mth] = funcName.split('.', 2);
+    if (symbolTable.classes?.[cls]?.methods?.[mth]?.file) {
+      return symbolTable.classes[cls].methods[mth].file;
+    }
+  }
+  for (const clsInfo of Object.values(symbolTable.classes || {})) {
+    if (clsInfo.methods?.[funcName]?.file) {
+      return clsInfo.methods[funcName].file;
+    }
+  }
+  return null;
 }
 
 // ── Tiny AI summary component ─────────────────────────────
@@ -37,29 +53,56 @@ function AiSummary({ loading, summary }) {
   );
 }
 
+const CFG_LEGEND = [
+  ['entry',     CFG_KIND_COLOR.entry],
+  ['branch',    CFG_KIND_COLOR.branch],
+  ['loop',      CFG_KIND_COLOR.loop],
+  ['statement', CFG_KIND_COLOR.statement],
+  ['return',    CFG_KIND_COLOR.return],
+  ['exit',      CFG_KIND_COLOR.exit],
+];
+
 export default function DashboardView({ result, projectName, onReset }) {
-  const [graphType,    setGraphType]    = useState('call_graph');
-  const [searchTerm,   setSearchTerm]   = useState('');
-  const [selectedNode, setSelectedNode] = useState(null);
-  const [note,         setNote]         = useState('');
-  const [codeContent,  setCodeContent]  = useState('');
-  const [codeFile,     setCodeFile]     = useState('');
-  const [codeLine,     setCodeLine]     = useState(null);
-  const [aiSummary,    setAiSummary]    = useState('');
-  const [aiLoading,    setAiLoading]    = useState(false);
+  const cfgKeys = useMemo(() => Object.keys(result?.cfgs || {}), [result]);
+
+  const [graphType,       setGraphType]       = useState('call_graph');
+  const [selectedCfgFunc, setSelectedCfgFunc] = useState(() => cfgKeys[0] || '');
+  const [searchTerm,      setSearchTerm]      = useState('');
+  const [selectedNode,    setSelectedNode]    = useState(null);
+  const [note,            setNote]            = useState('');
+  const [noteSaved,       setNoteSaved]       = useState(false);
+  const [codeContent,     setCodeContent]     = useState('');
+  const [codeFile,        setCodeFile]        = useState('');
+  const [codeLine,        setCodeLine]        = useState(null);
+  const [aiSummary,       setAiSummary]       = useState('');
+  const [aiLoading,       setAiLoading]       = useState(false);
   const cyRef = useRef(null);
 
-  // Fit graph on type/search change
+  // Sync CFG selection & clear stale state when project result changes
+  useEffect(() => {
+    setSelectedCfgFunc(cfgKeys[0] || '');
+    setSelectedNode(null);
+    setCodeContent('');
+    setCodeFile('');
+    setCodeLine(null);
+    setAiSummary('');
+    setNote('');
+  }, [result, cfgKeys]);
+
+  // Fit graph on type/search/cfg change
   useEffect(() => {
     const cy = cyRef.current;
     if (cy) {
       cy.resize();
       cy.fit(undefined, 40);
     }
-  }, [graphType, searchTerm]);
+  }, [graphType, selectedCfgFunc, searchTerm]);
 
-  // Build element counts
-  const graph = result?.[graphType];
+  const isCfg = graphType === 'cfg';
+  const graph = isCfg
+    ? (selectedCfgFunc ? result?.cfgs?.[selectedCfgFunc] : null)
+    : result?.[graphType];
+
   const nodeCount = (graph?.nodes || []).length;
   const edgeCount = (graph?.edges || []).length;
   const st = result?.symbol_table;
@@ -70,15 +113,15 @@ export default function DashboardView({ result, projectName, onReset }) {
                      .reduce((a, c) => a + Object.keys(c.methods || {}).length, 0),
   } : null;
 
-  // Collect all nodes from result for metadata lookup
-  const allNodes = [
+  // Collect active nodes for metadata lookup
+  const allNodes = useMemo(() => [
     ...(result?.call_graph?.nodes || []),
     ...(result?.dep_graph?.nodes  || []),
-  ];
+    ...(isCfg && selectedCfgFunc ? (result?.cfgs?.[selectedCfgFunc]?.nodes || []) : []),
+  ], [result, isCfg, selectedCfgFunc]);
 
   const handleNodeClick = useCallback(async (nodeId) => {
     if (!nodeId) {
-      // Clicked background — clear selection
       setSelectedNode(null);
       setCodeContent('');
       setCodeFile('');
@@ -91,9 +134,20 @@ export default function DashboardView({ result, projectName, onReset }) {
     }
 
     setSelectedNode(nodeId);
-    setNote('');
+    setNoteSaved(false);
+    try {
+      const savedNote = localStorage.getItem(`note:${projectName}:${nodeId}`) || '';
+      setNote(savedNote);
+    } catch {
+      setNote('');
+    }
     setAiSummary('');
     setAiLoading(false);
+
+    // Sync CFG function dropdown if user clicked a callable node in call_graph
+    if (!isCfg && result?.cfgs?.[nodeId]) {
+      setSelectedCfgFunc(nodeId);
+    }
 
     // Highlight neighborhood in graph
     const cy = cyRef.current;
@@ -105,66 +159,60 @@ export default function DashboardView({ result, projectName, onReset }) {
       cy.elements().not(neighborhood).addClass('faded');
     }
 
-    // Find node metadata from call_graph or dep_graph nodes
-    const nodeEl = allNodes.find(n => n.data.id === nodeId);
-    const file   = nodeEl?.data?.file;
-    const line   = nodeEl?.data?.line;
-    const type   = nodeEl?.data?.type || 'function';
+    const nodeEl = allNodes.find((n) => n.data.id === nodeId);
+    if (!nodeEl) return;
 
-    if (!file) return;  // no file info — nothing to show
+    let file = nodeEl.data.file;
+    const line = nodeEl.data.line;
+    const type = nodeEl.data.type || nodeEl.data.kind || 'function';
 
-    // Update file display immediately (so UI feels instant)
+    // Handle internal file nodes in dependency graph
+    if (!file && nodeEl.data.type === 'file' && !nodeEl.data.external) {
+      file = nodeEl.data.id;
+    }
+    // Handle CFG nodes by resolving their parent function's file
+    if (!file && isCfg && selectedCfgFunc) {
+      file = findSymbolFile(st, selectedCfgFunc);
+    }
+
+    if (!file) return;
+
     setCodeFile(file);
     setCodeLine(line || null);
 
-    // ── Fetch source code from backend ──────────────────────
     try {
-      const res = await fetch(`${API_BASE_URL}/api/file-content`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          project_name: projectName,
-          file_path:    file,
-        }),
-      });
+      const data = await fetchFileContent(projectName, file, result?.project_id);
+      const fullCode = data.content || '';
+      setCodeContent(fullCode);
 
-      if (res.ok) {
-        const data = await res.json();
-        const fullCode = data.content || '';
-        setCodeContent(fullCode);
+      if (isCfg) {
+        return; // CFG blocks jump directly to line without triggering redundant per-statement AI calls
+      }
 
-        // ── AI summary from code snippet ───────────────────
-        const snippet  = extractSnippet(fullCode, line);
-        const cacheKey = `ai:${projectName}:${nodeId}`;
-        const cached   = sessionStorage.getItem(cacheKey);
+      const snippet  = extractSnippet(fullCode, line);
+      const cacheKey = `ai:${projectName}:${nodeId}`;
+      const cached   = sessionStorage.getItem(cacheKey);
 
-        if (cached) {
-          setAiSummary(cached);
-        } else {
-          setAiLoading(true);
-          try {
-            const aiRes = await fetch(`${API_BASE_URL}/api/explain`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ node_id: nodeId, snippet, type }),
-            });
-            if (aiRes.ok) {
-              const aiData = await aiRes.json();
-              const summary = aiData.summary || aiData.explanation || '';
-              setAiSummary(summary);
-              if (summary) sessionStorage.setItem(cacheKey, summary);
-            }
-          } catch { /* AI is optional — silently skip */ }
-          finally { setAiLoading(false); }
-        }
+      if (cached) {
+        setAiSummary(cached);
       } else {
-        setCodeContent(`// Could not load file: ${file}\n// Status: ${res.status}`);
+        setAiLoading(true);
+        try {
+          const aiData = await explainNode(nodeId, snippet, type);
+          const summary = aiData.summary || aiData.explanation || '';
+          setAiSummary(summary);
+          if (summary) sessionStorage.setItem(cacheKey, summary);
+        } catch {
+          /* AI explanation is optional */
+        } finally {
+          setAiLoading(false);
+        }
       }
     } catch (err) {
       console.error('File fetch error:', err);
-      setCodeContent(`// Network error loading: ${file}`);
+      setCodeContent(`// Could not load file: ${file}\n// ${err.message}`);
     }
-  }, [allNodes, projectName]);
+  }, [allNodes, isCfg, projectName, result, selectedCfgFunc, st]);
 
   const fitGraph = () => {
     const cy = cyRef.current;
@@ -172,8 +220,14 @@ export default function DashboardView({ result, projectName, onReset }) {
   };
 
   const selectedNodeEl = selectedNode
-    ? allNodes.find(n => n.data.id === selectedNode)
+    ? allNodes.find((n) => n.data.id === selectedNode)
     : null;
+
+  const badgeColor = selectedNodeEl
+    ? (isCfg
+      ? (CFG_KIND_COLOR[selectedNodeEl.data.kind] || '#00e5ff')
+      : (TYPE_COLOR[selectedNodeEl.data.type] || '#5a5a7a'))
+    : '#5a5a7a';
 
   return (
     <div className="dashboard anim-fade-in">
@@ -182,13 +236,16 @@ export default function DashboardView({ result, projectName, onReset }) {
       <div className="dash-topbar">
         <div className="dash-topbar-left">
           <div className="dash-project-badge">
-            <div className="dash-project-badge-dot" />
             <span>{projectName}</span>
           </div>
         </div>
 
         <div className="dash-graph-tabs">
-          {[['call_graph', 'Call Graph'], ['dep_graph', 'Dependencies']].map(([key, label]) => (
+          {[
+            ['call_graph', 'Call Graph'],
+            ['dep_graph',  'Dependencies'],
+            ['cfg',        'Control Flow'],
+          ].map(([key, label]) => (
             <button
               key={key}
               className={`dash-tab-btn${graphType === key ? ' active' : ''}`}
@@ -199,13 +256,31 @@ export default function DashboardView({ result, projectName, onReset }) {
           ))}
         </div>
 
+        {isCfg && cfgKeys.length > 0 && (
+          <select
+            className="cfg-func-select"
+            value={selectedCfgFunc}
+            onChange={(e) => {
+              setSelectedCfgFunc(e.target.value);
+              setSelectedNode(null);
+            }}
+            aria-label="Select function for Control Flow Graph"
+          >
+            {cfgKeys.map((fn) => (
+              <option key={fn} value={fn}>
+                {fn}
+              </option>
+            ))}
+          </select>
+        )}
+
         {/* Search */}
         <input
           className="graph-search"
-          style={{ position: 'static', transform: 'none', width: 180 }}
+          style={{ position: 'static', transform: 'none', width: 160 }}
           placeholder="Search nodes…"
           value={searchTerm}
-          onChange={e => setSearchTerm(e.target.value)}
+          onChange={(e) => setSearchTerm(e.target.value)}
         />
 
         <div className="dash-stats">
@@ -219,13 +294,20 @@ export default function DashboardView({ result, projectName, onReset }) {
         </div>
 
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <button className="dash-fit-btn" onClick={fitGraph}>
+          <button
+            className="dash-fit-btn"
+            onClick={() => downloadResultsAsJson({ ...result, project_name: projectName })}
+            title="Download analysis JSON"
+          >
+            Export JSON
+          </button>
+          <button className="dash-fit-btn" onClick={fitGraph} title="Fit graph to view">
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
               <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
             </svg>
             Fit
           </button>
-          <button className="dash-reset-btn" onClick={onReset} title="Upload another project">
+          <button className="dash-reset-btn" onClick={onReset} title="Close project">
             ✕ Close
           </button>
         </div>
@@ -233,16 +315,27 @@ export default function DashboardView({ result, projectName, onReset }) {
 
       {/* ── Legend bar ── */}
       <div className="dash-legend">
-        {Object.entries(TYPE_COLOR).map(([type, color]) => (
-          <div key={type} className="legend-item">
-            <div className="legend-dot" style={{ background: color }} />
-            <span>{type}</span>
-          </div>
-        ))}
-        <div className="legend-item" style={{ gap: 4 }}>
-          <div className="legend-dot" style={{ background: 'transparent', border: '2px solid white', borderRadius: '50%' }} />
-          <span>entry point</span>
-        </div>
+        {isCfg ? (
+          CFG_LEGEND.map(([kind, color]) => (
+            <div key={kind} className="legend-item">
+              <div className="legend-dot" style={{ background: color }} />
+              <span>{kind}</span>
+            </div>
+          ))
+        ) : (
+          <>
+            {Object.entries(TYPE_COLOR).map(([type, color]) => (
+              <div key={type} className="legend-item">
+                <div className="legend-dot" style={{ background: color }} />
+                <span>{type}</span>
+              </div>
+            ))}
+            <div className="legend-item" style={{ gap: 4 }}>
+              <div className="legend-dot" style={{ background: 'transparent', border: '2px solid white', borderRadius: '50%' }} />
+              <span>entry point</span>
+            </div>
+          </>
+        )}
       </div>
 
       {/* ── Main split ── */}
@@ -256,16 +349,20 @@ export default function DashboardView({ result, projectName, onReset }) {
               Flow Architecture
             </div>
             <span className="panel-sub">
-              {graphType === 'call_graph' ? 'call graph' : 'dependency graph'}
+              {graphType === 'call_graph'
+                ? 'call graph'
+                : graphType === 'dep_graph'
+                  ? 'dependency graph'
+                  : `CFG • ${selectedCfgFunc || 'none'}`}
             </span>
           </div>
           <div className="cy-container" style={{ position: 'relative' }}>
             <GraphPanel
               result={result}
               graphType={graphType}
+              selectedCfgFunc={selectedCfgFunc}
               searchTerm={searchTerm}
               onNodeClick={handleNodeClick}
-              selectedNode={selectedNode}
               cyRef={cyRef}
             />
           </div>
@@ -280,8 +377,14 @@ export default function DashboardView({ result, projectName, onReset }) {
             </div>
             {selectedNode && (
               <button
-                style={{ background: 'transparent', border: 'none', color: 'var(--muted)',
-                         cursor: 'pointer', fontSize: 11, fontFamily: 'var(--font-mono)' }}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--muted)',
+                  cursor: 'pointer',
+                  fontSize: 11,
+                  fontFamily: 'var(--font-mono)',
+                }}
                 onClick={() => handleNodeClick(null)}
               >
                 Clear
@@ -295,15 +398,17 @@ export default function DashboardView({ result, projectName, onReset }) {
               <div className="node-inspector-top">
                 <span
                   className="node-type-badge"
-                  style={{ background: TYPE_COLOR[selectedNodeEl.data.type] || '#5a5a7a' }}
+                  style={{ background: badgeColor }}
                 >
-                  {(selectedNodeEl.data.type || 'node').toUpperCase()}
+                  {(selectedNodeEl.data.type || selectedNodeEl.data.kind || 'node').toUpperCase()}
                 </span>
-                <span className="node-name">{selectedNode}</span>
+                <span className="node-name">
+                  {selectedNodeEl.data.label || selectedNode}
+                </span>
               </div>
-              {selectedNodeEl.data.file && (
+              {(selectedNodeEl.data.file || codeFile) && (
                 <div className="node-meta">
-                  📄 {selectedNodeEl.data.file}
+                  📄 {selectedNodeEl.data.file || codeFile}
                   {selectedNodeEl.data.line ? ` : line ${selectedNodeEl.data.line}` : ''}
                 </div>
               )}
@@ -317,18 +422,24 @@ export default function DashboardView({ result, projectName, onReset }) {
               <textarea
                 className="note-textarea"
                 value={note}
-                onChange={e => setNote(e.target.value)}
+                onChange={(e) => {
+                  setNote(e.target.value);
+                  if (noteSaved) setNoteSaved(false);
+                }}
                 placeholder="Add notes about this node…"
               />
               <button
                 className="note-save-btn"
                 onClick={() => {
-                  // Notes saved locally for now
-                  const key = `note:${projectName}:${selectedNode}`;
-                  localStorage.setItem(key, note);
+                  try {
+                    const key = `note:${projectName}:${selectedNode}`;
+                    localStorage.setItem(key, note);
+                    setNoteSaved(true);
+                    setTimeout(() => setNoteSaved(false), 1800);
+                  } catch {}
                 }}
               >
-                Save
+                {noteSaved ? 'Saved!' : 'Save'}
               </button>
             </div>
           )}

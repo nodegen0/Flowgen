@@ -1,16 +1,29 @@
-import { useState, useEffect, useRef } from 'react';
 import CytoscapeComponent from 'react-cytoscapejs';
 import cytoscape from 'cytoscape';
 import dagre from 'cytoscape-dagre';
 
 cytoscape.use(dagre);
 
-// ── Node type colours (matching Dashboard.jsx) ────────────
-const TYPE_COLOR = {
+// ── Node type & CFG kind colours ───────────────────────────
+export const TYPE_COLOR = {
   function: '#00e5ff',
   class:    '#00ffa3',
   method:   '#ffb800',
   file:     '#7c3aed',
+  library:  '#5a5a7a',
+};
+
+export const CFG_KIND_COLOR = {
+  entry:     '#00ffa3',
+  exit:      '#ff4466',
+  branch:    '#ffb800',
+  loop:      '#7c3aed',
+  return:    '#ff6b35',
+  raise:     '#ff6b35',
+  throw:     '#ff6b35',
+  break:     '#ff6b35',
+  continue:  '#00e5ff',
+  statement: '#00e5ff',
 };
 
 // ── Cytoscape stylesheet ──────────────────────────────────
@@ -22,7 +35,7 @@ const CY_STYLE = [
       'background-color':   'data(color)',
       'border-width':       2,
       'border-color':       'data(borderColor)',
-      label:                'data(id)',
+      label:                'data(label)',
       color:                '#000000',
       'font-size':          '13px',
       'font-family':        'JetBrains Mono, monospace',
@@ -89,9 +102,9 @@ const CY_STYLE = [
 export default function GraphPanel({
   result,
   graphType,
+  selectedCfgFunc,
   searchTerm,
   onNodeClick,
-  selectedNode,
   cyRef,
 }) {
   if (!result) {
@@ -104,37 +117,56 @@ export default function GraphPanel({
     );
   }
 
-  const graph = result[graphType];
+  const isCfg = graphType === 'cfg';
+  const graph = isCfg
+    ? (selectedCfgFunc ? result.cfgs?.[selectedCfgFunc] : null)
+    : result[graphType];
+
   if (!graph) {
     return (
       <div className="empty-state">
         <div className="empty-icon">∅</div>
         <h2 className="empty-title">Graph unavailable</h2>
-        <p className="empty-sub">This graph type has no data</p>
+        <p className="empty-sub">
+          {isCfg
+            ? 'Select a function or method to view its Control Flow Graph'
+            : 'This graph type has no data'}
+        </p>
       </div>
     );
   }
 
-  // Build Cytoscape elements
-  const hasIncoming = new Set((graph.edges || []).map(e => e.data.target));
+  const hasIncoming = new Set((graph.edges || []).map((e) => e.data.target));
+  const query = searchTerm.trim().toLowerCase();
+
   const nodes = (graph.nodes || [])
-    .filter(n => !searchTerm ||
-      n.data.id.toLowerCase().includes(searchTerm.toLowerCase()))
-    .map(n => {
-      const isEntry = !hasIncoming.has(n.data.id);
+    .filter((n) => {
+      if (!query) return true;
+      const idMatch = n.data.id?.toLowerCase().includes(query);
+      const labelMatch = n.data.label?.toLowerCase().includes(query);
+      return idMatch || labelMatch;
+    })
+    .map((n) => {
+      const nodeColor = isCfg
+        ? (CFG_KIND_COLOR[n.data.kind] || '#00e5ff')
+        : (TYPE_COLOR[n.data.type] || '#5a5a7a');
+      const isEntry = isCfg
+        ? n.data.kind === 'entry'
+        : !hasIncoming.has(n.data.id);
       return {
         data: {
           ...n.data,
-          color:       TYPE_COLOR[n.data.type] || '#5a5a7a',
-          borderColor: isEntry ? '#ffffff' : (TYPE_COLOR[n.data.type] || '#5a5a7a'),
+          label:       n.data.label || n.data.id,
+          color:       nodeColor,
+          borderColor: isEntry ? '#ffffff' : nodeColor,
         },
       };
     });
 
-  const nodeIds = new Set(nodes.map(n => n.data.id));
+  const nodeIds = new Set(nodes.map((n) => n.data.id));
   const edges = (graph.edges || [])
-    .filter(e => nodeIds.has(e.data.source) && nodeIds.has(e.data.target))
-    .map(e => ({ data: e.data }));
+    .filter((e) => nodeIds.has(e.data.source) && nodeIds.has(e.data.target))
+    .map((e) => ({ data: e.data }));
 
   const elements = [...nodes, ...edges];
 
@@ -144,7 +176,7 @@ export default function GraphPanel({
         <div className="empty-icon">∅</div>
         <h2 className="empty-title">No symbols found</h2>
         <p className="empty-sub">
-          {searchTerm ? `No nodes match "${searchTerm}"` : 'No functions, classes or methods detected'}
+          {searchTerm ? `No nodes match "${searchTerm}"` : 'No nodes detected in this graph'}
         </p>
       </div>
     );
@@ -152,7 +184,7 @@ export default function GraphPanel({
 
   return (
     <CytoscapeComponent
-      key={`${graphType}-${searchTerm}`}
+      key={`${graphType}-${selectedCfgFunc || ''}-${searchTerm}`}
       elements={elements}
       style={{ width: '100%', height: '100%' }}
       layout={{
@@ -164,12 +196,13 @@ export default function GraphPanel({
         edgeSep:           15,
         padding:           40,
         animate:           true,
-        animationDuration: 450,
+        animationDuration: 400,
         fit:               true,
       }}
       stylesheet={CY_STYLE}
       cy={(cy) => {
         cyRef.current = cy;
+        cy.off('tap');
         cy.on('tap', 'node', (evt) => {
           onNodeClick(evt.target.id());
         });

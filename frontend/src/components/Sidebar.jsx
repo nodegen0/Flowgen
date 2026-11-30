@@ -65,7 +65,6 @@ export default function Sidebar({
         {!isMinimized ? (
           <>
             <div className="brand-wrap">
-              <span className="brand-dot" />
               <span className="brand">FLOW GEN</span>
             </div>
             <div className="header-actions">
@@ -253,8 +252,14 @@ export default function Sidebar({
           <div className="profile-container">
             <div
               className="profile"
-              onClick={() => setProfileMenuOpen((prev) => !prev)}
-              title={isMinimized ? `${user.username} (${user.email || 'User'})\nClick to log out` : undefined}
+              onClick={() => {
+                if (isMinimized) {
+                  setProfileMenuOpen((prev) => !prev);
+                } else {
+                  onOpenAuth?.('account');
+                }
+              }}
+              title={isMinimized ? `${user.username} (${user.email || 'User'})\nClick for account menu` : 'Account settings'}
             >
               <div className="avatar">{userInitial}</div>
               {!isMinimized && (
@@ -290,6 +295,16 @@ export default function Sidebar({
                   <strong>{user.username}</strong>
                   {user.email && <span>{user.email}</span>}
                 </div>
+                <button
+                  type="button"
+                  className="menu-settings-btn"
+                  onClick={() => {
+                    setProfileMenuOpen(false);
+                    onOpenAuth?.('account');
+                  }}
+                >
+                  Account Settings
+                </button>
                 <button
                   type="button"
                   className="menu-logout-btn"

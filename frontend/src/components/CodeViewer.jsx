@@ -101,7 +101,7 @@ export default function CodeViewer({ code, filename, targetLine }) {
             <polyline points="14 2 14 8 20 8"/>
           </svg>
           {filename
-            ? <><span>{filename.split('/').pop()}</span></>
+            ? <><span>{filename.split(/[/\\]/).pop()}</span></>
             : <span style={{ opacity: 0.4 }}>No file loaded</span>
           }
         </div>

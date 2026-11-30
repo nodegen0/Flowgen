@@ -1,6 +1,33 @@
+import re
 from pydantic import BaseModel, field_validator
 from typing import Any, Optional
 from datetime import datetime
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
+
+
+def _validate_username(v: str) -> str:
+    cleaned = v.strip()
+    if not _USERNAME_RE.match(cleaned):
+        raise ValueError("Username must be 3-32 characters (letters, numbers, _, ., -)")
+    return cleaned
+
+
+def _validate_email(v: str) -> str:
+    cleaned = v.strip().lower()
+    if not _EMAIL_RE.match(cleaned):
+        raise ValueError("Please provide a valid email address")
+    return cleaned
+
+
+def _validate_password(v: str) -> str:
+    if len(v.encode("utf-8")) > 72:
+        raise ValueError("Password must be 72 characters or fewer")
+    if len(v) < 6:
+        raise ValueError("Password must be at least 6 characters")
+    return v
+
 
 # ── What the frontend sends to REGISTER ──
 class UserRegister(BaseModel):
@@ -8,14 +35,45 @@ class UserRegister(BaseModel):
     email: str
     password: str
 
+    @field_validator("username")
+    @classmethod
+    def check_username(cls, v):
+        return _validate_username(v)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v):
+        return _validate_email(v)
+
     @field_validator("password")
     @classmethod
     def password_length(cls, v):
-        if len(v.encode("utf-8")) > 72:
-            raise ValueError("Password must be 72 characters or fewer")
-        if len(v) < 6:
-            raise ValueError("Password must be at least 6 characters")
-        return v
+        return _validate_password(v)
+
+
+class UserProfileUpdate(BaseModel):
+    username: Optional[str] = None
+    email: Optional[str] = None
+
+    @field_validator("username")
+    @classmethod
+    def check_username(cls, v):
+        return _validate_username(v) if v is not None else v
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v):
+        return _validate_email(v) if v is not None else v
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def check_new_password(cls, v):
+        return _validate_password(v)
 
 # ── What the frontend sends to LOGIN ──
 class UserLogin(BaseModel):

@@ -36,6 +36,17 @@ function getAuthHeaders(isJson = false) {
   return headers;
 }
 
+function parseApiError(err, fallback) {
+  if (!err || !err.detail) return fallback;
+  if (typeof err.detail === 'string') return err.detail;
+  if (Array.isArray(err.detail) && err.detail.length > 0) {
+    const first = err.detail[0];
+    if (typeof first === 'string') return first;
+    if (first?.msg) return first.msg.replace(/^Value error,\s*/i, '');
+  }
+  return fallback;
+}
+
 // ── Authentication API ──────────────────────────────────────────
 export async function loginUser(username, password) {
   const res = await fetch(`${API_BASE_URL}/auth/login`, {
@@ -45,7 +56,7 @@ export async function loginUser(username, password) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Login failed (${res.status})`);
+    throw new Error(parseApiError(err, `Login failed (${res.status})`));
   }
   const data = await res.json();
   if (data.access_token) {
@@ -62,8 +73,50 @@ export async function registerUser(username, email, password) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Registration failed (${res.status})`);
+    throw new Error(parseApiError(err, `Registration failed (${res.status})`));
   }
+  return await res.json();
+}
+
+export async function updateUserProfile(updates) {
+  const res = await fetch(`${API_BASE_URL}/auth/profile`, {
+    method: 'PUT',
+    headers: getAuthHeaders(true),
+    body: JSON.stringify(updates),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(parseApiError(err, `Could not update profile (${res.status})`));
+  }
+  return await res.json();
+}
+
+export async function changeUserPassword(currentPassword, newPassword) {
+  const res = await fetch(`${API_BASE_URL}/auth/password`, {
+    method: 'PUT',
+    headers: getAuthHeaders(true),
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(parseApiError(err, `Could not change password (${res.status})`));
+  }
+  return await res.json();
+}
+
+export async function deleteUserAccount() {
+  const res = await fetch(`${API_BASE_URL}/auth/account`, {
+    method: 'DELETE',
+    headers: getAuthHeaders(true),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(parseApiError(err, `Could not delete account (${res.status})`));
+  }
+  setAuthToken(null);
   return await res.json();
 }
 
@@ -130,9 +183,61 @@ export async function deleteProject(projectId) {
 
 // ── Utilities & Uploads ─────────────────────────────────────────
 export function isGitUrl(text) {
-  return /^https?:\/\/\S+\.(git)$/i.test(text) ||
+  return /^(https?|ssh):\/\/\S+\.(git)$/i.test(text) ||
          /^https?:\/\/(www\.)?(github|gitlab|bitbucket)\.com\/\S+/i.test(text) ||
-         /^git@\S+:\S+\.git$/i.test(text);
+         /^git@\S+:\S+(\.git)?$/i.test(text);
+}
+
+export async function fetchFileContent(projectName, filePath, projectId = null) {
+  const res = await fetch(`${API_BASE_URL}/api/file-content`, {
+    method: 'POST',
+    headers: getAuthHeaders(true),
+    body: JSON.stringify({
+      project_name: projectName,
+      file_path: filePath,
+      project_id: projectId,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Could not load file (${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function explainNode(nodeId, snippet, type = 'function') {
+  const res = await fetch(`${API_BASE_URL}/api/explain`, {
+    method: 'POST',
+    headers: getAuthHeaders(true),
+    body: JSON.stringify({ node_id: nodeId, snippet, type }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Explain failed (${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function sendChatMessage(content, projectContext = null) {
+  const res = await fetch(`${API_BASE_URL}/api/chat`, {
+    method: 'POST',
+    headers: getAuthHeaders(true),
+    body: JSON.stringify({ content, project_context: projectContext }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Chat error (${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function fetchUserStorage() {
+  const res = await fetch(`${API_BASE_URL}/api/user/storage`, {
+    method: 'GET',
+    headers: getAuthHeaders(true),
+  });
+  if (!res.ok) return null;
+  return await res.json();
 }
 
 export async function uploadZip(file) {

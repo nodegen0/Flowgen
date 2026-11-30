@@ -29,6 +29,7 @@ export default function App() {
 
   // Authentication
   const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authInitialTab, setAuthInitialTab] = useState('login');
 
@@ -78,23 +79,32 @@ export default function App() {
         const currentUser = await fetchCurrentUser();
         if (currentUser) {
           setUser(currentUser);
+          await loadProjects('');
+        } else {
+          setProjects([]);
         }
       } catch (err) {
         console.warn('Error verifying auth session:', err);
+        setProjects([]);
       } finally {
-        loadProjects('');
+        setAuthReady(true);
       }
     }
     init();
   }, [loadProjects]);
 
-  // Handle Search input change with debounced API search
+  // Handle Search input change with debounced API search (after auth check completes)
   useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      setProjects([]);
+      return;
+    }
     const timer = setTimeout(() => {
       loadProjects(searchTerm);
     }, 250);
     return () => clearTimeout(timer);
-  }, [searchTerm, loadProjects]);
+  }, [searchTerm, loadProjects, authReady, user]);
 
   function reset() {
     setStatus('idle');
@@ -196,6 +206,14 @@ export default function App() {
     }
   }
 
+  function clearSessionCaches() {
+    try {
+      Object.keys(sessionStorage)
+        .filter((k) => k.startsWith('ai:'))
+        .forEach((k) => sessionStorage.removeItem(k));
+    } catch {}
+  }
+
   // Auth Handlers
   function handleOpenAuth(tab = 'login') {
     setAuthInitialTab(tab);
@@ -203,16 +221,19 @@ export default function App() {
   }
 
   function handleAuthSuccess(token, userProfile) {
+    clearSessionCaches();
+    reset();
     setUser(userProfile);
     loadProjects('');
     showToast(`Welcome back, ${userProfile.username}!`);
   }
 
   function handleLogout() {
+    clearSessionCaches();
     setAuthToken(null);
     setUser(null);
+    setProjects([]);
     reset();
-    loadProjects('');
     showToast('Logged out successfully');
   }
 
@@ -336,18 +357,30 @@ export default function App() {
         )}
       </main>
 
-      {/* ── Authentication Modal ── */}
+      {/* ── Authentication & Account Management Modal ── */}
       <AuthModal
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onAuthSuccess={handleAuthSuccess}
+        onProfileUpdated={(updated) => {
+          setUser(updated);
+          loadProjects(searchTerm);
+          showToast('Profile updated successfully');
+        }}
+        onAccountDeleted={() => {
+          clearSessionCaches();
+          setUser(null);
+          setProjects([]);
+          reset();
+          showToast('Account deleted');
+        }}
+        user={user}
         initialTab={authInitialTab}
       />
 
       {/* ── Toast Notification ── */}
       {toastMessage && (
         <div className="toast-notification" role="status">
-          <span className="toast-dot" />
           <span>{toastMessage}</span>
         </div>
       )}

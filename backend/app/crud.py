@@ -1,6 +1,17 @@
+import os
+import re
+import shutil
 from datetime import datetime
 from bson import ObjectId
+from bson.errors import InvalidId
 from app.database import users_col, projects_col, analyses_col, annotations_col, bookings_col
+
+
+def _to_object_id(val: str) -> ObjectId | None:
+    try:
+        return ObjectId(val)
+    except (InvalidId, TypeError):
+        return None
 
 
 def to_doc(d):
@@ -29,18 +40,93 @@ async def create_user(username: str, email: str, hashed_password: str):
 
 
 async def get_user_by_username(username: str):
-    """Find a user by username — used during login."""
-    return await users_col.find_one({"username": username})
+    """Find a user by username (case-insensitive)."""
+    cleaned = (username or "").strip()
+    if not cleaned:
+        return None
+    user = await users_col.find_one({"username": cleaned})
+    if user:
+        return user
+    return await users_col.find_one({"username": {"$regex": f"^{re.escape(cleaned)}$", "$options": "i"}})
+
+
+async def get_user_by_email(email: str):
+    """Find a user by email (case-insensitive)."""
+    cleaned = (email or "").strip().lower()
+    if not cleaned:
+        return None
+    user = await users_col.find_one({"email": cleaned})
+    if user:
+        return user
+    return await users_col.find_one({"email": {"$regex": f"^{re.escape(cleaned)}$", "$options": "i"}})
+
+
+async def get_user_by_username_or_email(identifier: str):
+    """Find a user by username or email for login."""
+    cleaned = (identifier or "").strip()
+    if not cleaned:
+        return None
+    if "@" in cleaned:
+        user = await get_user_by_email(cleaned)
+        if user:
+            return user
+    return await get_user_by_username(cleaned)
+
+
+async def update_user_profile(user_id: str, updates: dict):
+    """Update user profile fields and sync username on owned projects."""
+    oid = _to_object_id(user_id)
+    if not oid:
+        return None
+    clean_updates = {k: v for k, v in updates.items() if v is not None}
+    if not clean_updates:
+        return to_doc(await users_col.find_one({"_id": oid}))
+    result = await users_col.find_one_and_update(
+        {"_id": oid},
+        {"$set": clean_updates},
+        return_document=True,
+    )
+    if result and "username" in clean_updates:
+        await projects_col.update_many(
+            {"user_id": user_id},
+            {"$set": {"username": clean_updates["username"]}},
+        )
+    return to_doc(result)
+
+
+async def update_user_password(user_id: str, hashed_password: str) -> bool:
+    """Update user's password hash."""
+    oid = _to_object_id(user_id)
+    if not oid:
+        return False
+    res = await users_col.update_one(
+        {"_id": oid},
+        {"$set": {"password": hashed_password}},
+    )
+    return res.matched_count > 0
+
+
+async def delete_user_account(user_id: str) -> bool:
+    """Delete a user account along with all their projects, analyses, annotations, and disk files."""
+    oid = _to_object_id(user_id)
+    if not oid:
+        return False
+    project_ids = [str(p["_id"]) async for p in projects_col.find({"user_id": user_id}, {"_id": 1})]
+    for pid in project_ids:
+        await delete_project(pid)
+    res = await users_col.delete_one({"_id": oid})
+    return res.deleted_count > 0
 
 
 # ── PROJECTS ───────────────────────────────────────────────
 
-async def create_project(user_id: str, name: str, zip_path: str):
+async def create_project(user_id: str, name: str, zip_path: str, project_path: str | None = None):
     project = {
-        "user_id":    user_id,
-        "name":       name,
-        "zip_path":   zip_path,
-        "created_at": datetime.utcnow(),
+        "user_id":      user_id,
+        "name":         name,
+        "zip_path":     zip_path,
+        "project_path": project_path,
+        "created_at":   datetime.utcnow(),
     }
     result = await projects_col.insert_one(project)
     return to_doc({**project, "_id": result.inserted_id})
@@ -53,15 +139,35 @@ async def get_user_projects(user_id: str):
 
 
 async def get_project(project_id: str):
-    result = await projects_col.find_one({"_id": ObjectId(project_id)})
+    oid = _to_object_id(project_id)
+    if not oid:
+        return None
+    result = await projects_col.find_one({"_id": oid})
     return to_doc(result)
 
 
 async def delete_project(project_id: str):
-    result = await projects_col.find_one_and_delete(
-        {"_id": ObjectId(project_id)}
-    )
-    # Also delete all analyses belonging to this project
+    oid = _to_object_id(project_id)
+    if not oid:
+        return None
+    result = await projects_col.find_one_and_delete({"_id": oid})
+    if result:
+        zip_path = result.get("zip_path")
+        if zip_path and os.path.isfile(zip_path):
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+        proj_path = result.get("project_path")
+        if proj_path and os.path.isdir(proj_path):
+            shutil.rmtree(proj_path, ignore_errors=True)
+        # Clean up analyses and their annotations
+        analysis_ids = [
+            str(a["_id"])
+            async for a in analyses_col.find({"project_id": project_id}, {"_id": 1})
+        ]
+        if analysis_ids:
+            await annotations_col.delete_many({"analysis_id": {"$in": analysis_ids}})
     await analyses_col.delete_many({"project_id": project_id})
     return to_doc(result)
 
@@ -83,7 +189,10 @@ async def create_analysis(project_id: str, symbol_table: dict,
 
 
 async def get_analysis(analysis_id: str):
-    return to_doc(await analyses_col.find_one({"_id": ObjectId(analysis_id)}))
+    oid = _to_object_id(analysis_id)
+    if not oid:
+        return None
+    return to_doc(await analyses_col.find_one({"_id": oid}))
 
 
 async def get_analyses_for_project(project_id: str):
@@ -112,9 +221,10 @@ async def get_annotations(analysis_id: str):
 
 
 async def delete_annotation(annotation_id: str):
-    result = await annotations_col.find_one_and_delete(
-        {"_id": ObjectId(annotation_id)}
-    )
+    oid = _to_object_id(annotation_id)
+    if not oid:
+        return None
+    result = await annotations_col.find_one_and_delete({"_id": oid})
     return to_doc(result)
 
 
@@ -162,8 +272,11 @@ async def get_user_bookings(email: str):
 
 async def cancel_booking(booking_id: str):
     """Cancel a booking by setting status to cancelled."""
+    oid = _to_object_id(booking_id)
+    if not oid:
+        return None
     result = await bookings_col.find_one_and_update(
-        {"_id": ObjectId(booking_id)},
+        {"_id": oid},
         {"$set": {"status": "cancelled"}},
         return_document=True
     )

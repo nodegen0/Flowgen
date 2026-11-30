@@ -52,10 +52,11 @@ async def get_current_user(token: str = Depends(oauth2_scheme)):
         user_id: str = payload.get("sub")
         if user_id is None:
             raise credentials_exception
-    except JWTError:
+        oid = ObjectId(user_id)
+    except Exception:
         raise credentials_exception
 
-    user = await users_col.find_one({"_id": ObjectId(user_id)})
+    user = await users_col.find_one({"_id": oid})
     if user is None:
         raise credentials_exception
     return user

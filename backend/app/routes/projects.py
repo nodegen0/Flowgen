@@ -1,5 +1,6 @@
 import sys
 import os
+import re
 from pathlib import Path
 from fastapi import APIRouter, UploadFile, File, Depends, HTTPException
 from fastapi.responses import PlainTextResponse
@@ -16,6 +17,7 @@ from app import crud
 from app.database import projects_col
 
 from main import (
+    UPLOAD_DIR,
     save_file,
     extract_project,
     analyze_project,
@@ -28,6 +30,40 @@ from main import (
 router = APIRouter(tags=["Projects"])
 
 
+def build_static_explanation(node_id: str, snippet: str, node_type: str = "function") -> str:
+    """Generate a deterministic structural summary when Gemini API key is not configured."""
+    lines = [ln for ln in (snippet or "").splitlines() if ln.strip()]
+    header = lines[0].strip() if lines else node_id
+
+    params = []
+    m = re.search(r"\(([^)]*)\)", header)
+    if m:
+        raw_params = [p.strip() for p in m.group(1).split(",") if p.strip()]
+        params = [p for p in raw_params if p not in ("self", "cls")]
+
+    calls = sorted(set(re.findall(r"\b([A-Za-z_][\w.]*)\s*\(", "\n".join(lines[1:]))))
+    calls = [c for c in calls if c not in ("if", "for", "while", "switch", "catch", "return", "sizeof")][:8]
+    has_branch = any(re.search(r"\b(if|elif|else|switch|try|except|catch)\b", ln) for ln in lines)
+    has_loop = any(re.search(r"\b(for|while|do)\b", ln) for ln in lines)
+    returns = [ln.strip() for ln in lines if re.match(r"^(return|raise|throw)\b", ln.strip())][:3]
+
+    flow_parts = []
+    if has_branch:
+        flow_parts.append("conditional branching")
+    if has_loop:
+        flow_parts.append("iterative looping")
+    flow_desc = " with " + " and ".join(flow_parts) if flow_parts else ""
+
+    summary_lines = [
+        f"1. **What it does** — Defines {node_type} `{node_id}` ({len(lines)} lines{flow_desc}).",
+        f"2. **Inputs** — {', '.join(f'`{p}`' for p in params) if params else 'No explicit parameters detected'}.",
+        f"3. **Process** — Executes `{header}`{flow_desc or ' sequentially'}.",
+        f"4. **Output/Effect** — {'; '.join(f'`{r}`' for r in returns) if returns else 'No explicit return statement in snippet'}.",
+        f"5. **Calls** — {', '.join(f'`{c}`' for c in calls) if calls else 'No nested calls detected in snippet'}.",
+    ]
+    return "\n".join(summary_lines)
+
+
 @router.post("/analyze", response_model=AnalysisOut)
 async def analyze(
     file: UploadFile = File(...),
@@ -35,9 +71,9 @@ async def analyze(
 ):
     user_id  = str(current_user["_id"])
     zip_path = save_file(file)
-    project  = await crud.create_project(user_id, file.filename, zip_path)
-
     extract_path = extract_project(zip_path)
+    project  = await crud.create_project(user_id, file.filename, zip_path, project_path=extract_path)
+
     symbol_table = analyze_project(extract_path)
 
     call_graph = graph_to_json(build_call_graph(symbol_table))
@@ -54,24 +90,41 @@ async def list_projects(current_user: dict = Depends(get_current_user)):
     return await crud.get_user_projects(str(current_user["_id"]))
 
 
+async def _verify_project_owner(project_id: str, current_user: dict) -> dict:
+    project = await crud.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.get("user_id") != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="Not your project")
+    return project
+
+
+async def _verify_analysis_owner(analysis_id: str, current_user: dict) -> tuple[dict, dict]:
+    analysis = await crud.get_analysis(analysis_id)
+    if not analysis:
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    project = await _verify_project_owner(analysis["project_id"], current_user)
+    return analysis, project
+
+
 @router.get("/projects/{project_id}/analyses", response_model=list[AnalysisOut])
 async def list_analyses(project_id: str,
                          current_user: dict = Depends(get_current_user)):
+    await _verify_project_owner(project_id, current_user)
     return await crud.get_analyses_for_project(project_id)
 
 
 @router.get("/analyses/{analysis_id}", response_model=AnalysisOut)
 async def get_analysis(analysis_id: str,
                         current_user: dict = Depends(get_current_user)):
-    analysis = await crud.get_analysis(analysis_id)
-    if not analysis:
-        raise HTTPException(status_code=404, detail="Analysis not found")
+    analysis, _ = await _verify_analysis_owner(analysis_id, current_user)
     return analysis
 
 
 @router.post("/analyses/{analysis_id}/annotations", response_model=AnnotationOut)
 async def add_annotation(analysis_id: str, body: AnnotationCreate,
                           current_user: dict = Depends(get_current_user)):
+    await _verify_analysis_owner(analysis_id, current_user)
     return await crud.create_annotation(
         analysis_id, body.node_id, body.note, body.color
     )
@@ -80,15 +133,22 @@ async def add_annotation(analysis_id: str, body: AnnotationCreate,
 @router.get("/analyses/{analysis_id}/annotations", response_model=list[AnnotationOut])
 async def get_annotations(analysis_id: str,
                            current_user: dict = Depends(get_current_user)):
+    await _verify_analysis_owner(analysis_id, current_user)
     return await crud.get_annotations(analysis_id)
 
 
 @router.delete("/annotations/{annotation_id}")
 async def delete_annotation(annotation_id: str,
                               current_user: dict = Depends(get_current_user)):
-    ann = await crud.delete_annotation(annotation_id)
-    if not ann:
+    from app.database import annotations_col
+    oid = crud._to_object_id(annotation_id)
+    if not oid:
         raise HTTPException(status_code=404, detail="Not found")
+    ann_doc = await annotations_col.find_one({"_id": oid})
+    if not ann_doc:
+        raise HTTPException(status_code=404, detail="Not found")
+    await _verify_analysis_owner(ann_doc["analysis_id"], current_user)
+    await crud.delete_annotation(annotation_id)
     return {"deleted": annotation_id}
 
 
@@ -103,30 +163,37 @@ async def get_file_content(
     Returns raw source code of a file inside the analyzed project.
     filepath is relative to the extracted project root.
     """
-    analysis = await crud.get_analysis(analysis_id)
-    if not analysis:
-        raise HTTPException(status_code=404, detail="Analysis not found")
+    analysis, _ = await _verify_analysis_owner(analysis_id, current_user)
 
-    # Get the project to find where the zip was extracted
-    project = await projects_col.find_one(
-        {"_id": ObjectId(analysis["project_id"])}
-    )
+    # Get the project to find where the zip/repo was extracted
+    try:
+        proj_oid = ObjectId(analysis["project_id"])
+    except Exception:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    project = await projects_col.find_one({"_id": proj_oid})
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
     # Build the full path to the file
-    zip_path     = project["zip_path"]                        # uploads/foo.zip
-    project_name = os.path.basename(zip_path).replace(".zip", "")
-    extract_root = os.path.join(str(BACKEND_DIR), "uploads", project_name)     # uploads/foo/
-    full_path    = os.path.join(extract_root, filepath)
+    extract_root = project.get("project_path")
+    if not extract_root:
+        zip_path = project.get("zip_path", "")
+        if zip_path:
+            project_name = os.path.splitext(os.path.basename(zip_path))[0]
+            extract_root = os.path.join(UPLOAD_DIR, project_name)
+        else:
+            extract_root = os.path.join(UPLOAD_DIR, project.get("name", ""))
+
+    extract_root = os.path.abspath(extract_root)
+    safe_rel = filepath.replace("\\", "/").lstrip("/")
+    full_path = os.path.abspath(os.path.join(extract_root, safe_rel))
 
     # Security check — make sure path doesn't escape the project folder
-    full_path    = os.path.normpath(full_path)
-    extract_root = os.path.normpath(extract_root)
-    if not full_path.startswith(extract_root):
+    if os.path.commonpath([full_path, extract_root]) != extract_root:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    if not os.path.exists(full_path):
+    if not os.path.isfile(full_path):
         raise HTTPException(status_code=404, detail=f"File not found: {filepath}")
 
     with open(full_path, "r", encoding="utf-8", errors="replace") as f:
@@ -159,6 +226,7 @@ async def explain_node(
     Takes a node_id + its source code snippet,
     sends it to Gemini, returns a plain-English summary.
     """
+    await _verify_analysis_owner(analysis_id, current_user)
     node_id   = body.get("node_id", "")
     code      = body.get("code", "")
     node_type = body.get("node_type", "function")
@@ -166,9 +234,9 @@ async def explain_node(
     if not code:
         raise HTTPException(status_code=400, detail="No code provided")
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="Gemini API key not configured")
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not api_key or api_key == "your_gemini_api_key_here":
+        return {"summary": build_static_explanation(node_id, code, node_type), "node_id": node_id}
 
     try:
         import google.genai as genai
@@ -200,4 +268,4 @@ Keep it short, clear, and developer-friendly. No fluff."""
 
     except Exception as e:
         print(f"Gemini explain error: {e}")
-        raise HTTPException(status_code=500, detail=f"Gemini error: {str(e)}")
+        return {"summary": build_static_explanation(node_id, code, node_type), "node_id": node_id}
